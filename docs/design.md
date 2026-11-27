@@ -68,3 +68,84 @@
 - 组合搜索为精确 DFS，库存规模大时用节点上限保证响应；超限会在 `solver.*_search_complete` 标注，
   此时结果为已找到的较优解而非穷举最优。
 - 默认单根同定尺；无法完成时自动放宽为同根混切并标注 `fallback_mixed`。
+
+---
+
+# 7. 来料加工：所有权、可用权益、实物与服务订单分账
+
+来料域在独立的 `inbound_*` / `equity_entries` 表中实现，**不写入**自有库存 `bars`，
+从根上避免「把客户来料混进自有库存、只在订单上留客户名」。四件事分开但一致：
+
+| 关注点 | 载体 | 说明 |
+| --- | --- | --- |
+| 所有权/权属 | `inbound_customers`、`inbound_materials.owner_customer_id` | 每根来料有明确客户权属；隔离料只供本客户 |
+| 可用权益（mm） | `equity_entries` 流水，按 `客户×材质×等级` 求余额 | 可继续加工/退料的毫米请求权；批准退料另计冻结 |
+| 实际物料 | `inbound_materials`（根/退料裁出段） | `remaining_length_mm` 只在真实开切/退料裁切时变动，`reserved_mm` 为已批准退料预占 |
+| 服务订单 | `inbound_service_orders/items`、`inbound_processings` | 客户订购的加工服务与每刀实际来源、代用 provenance |
+
+## 7.1 两条合法路线，系统不替客户选择混用
+
+- **逐根隔离 `isolated`（默认）**：`pooled=false`，他人订单绝不能切该根；容易归还原物。
+- **共同加工池 `pool`**：仅当双方都有 `active` 的 `SubstitutionAuthorization`（同材质、等级/替代范围、
+  项目范围均覆盖，且客户本人签署）并把料 `pooled=true` 后，才允许跨客户取料。
+  员工端只能建 `pending` 邀请，`active` 只能由客户本人 `/api/my/authorizations` 产生。
+  未授权/单向授权/已撤销分别返回 `isolated_material`、`substitution_not_authorized`、
+  `authorization_revoked`，且在任何权益/物料变动**之前**拒绝。
+
+撤销只影响尚未执行的加工：历史 `equity_entries` 与 `inbound_processings` 不删不改，已交付成品与已结转权益保留。
+
+## 7.2 选型：权益流水模型（ledger），而非所有权份额段模型
+
+题目允许二选一，本实现选择**流水模型**：
+
+- 权益不绑到某根实物，只是按权益池的一笔笔带符号毫米流水，余额 `Σ delta_mm`。
+- 每次加工显式保存借记/贷记（`consume`、`substitution_transfer_out/in`），同一次结转共用 `settlement_group`。
+- 退料时**重新求一组具体可交付材料**（`suggest_allocations` 或人工指定），批准后预占、真实裁切时才扣权益与新锯缝。
+
+与**份额段模型**的比较（题目要求说明）：
+
+- *查某段来源*：份额模型可直接在具体物料的权属分段上看到「这 3590mm 归 A」，直观；流水模型要经
+  `settlement_group → processing/return → equity_entry` 与退料分配/provenance 反查，但每笔分录的 memo、
+  对方客户、来源 tag 已足够逐笔追溯，客户页「加工与代用来源」即此视图。
+- *一次退料更改的记录范围*：份额模型除写权益扣减外，还要**拆分/合并/改写 6000 根上的权属分段**多行，
+  混切与代用会频繁拆并；流水模型只追加 `return_deliver`/`return_kerf` 两笔流水 + 一次临时实物分配
+  （`return_allocations`，真实裁切时生成 `return_segment`），不动历史分录。
+- *主要风险与对冲*：流水模型权益不绑物，可能「额度对、实物配不出」。对冲是退料必须落到具体分配并最终批准，
+  批准即行锁预占实物毫米；配不出合格实物一律 `negotiation`，且 `returned_net_mm` 只有 `delivered` 才非 0，
+  因此不可能把未切的 3590 显示为已交还。
+
+## 7.3 A/B 题样的分录（锯缝 5，各自承担）
+
+初始：`receipt` A +6000、B +6000。共同池，两件都从 A 根切出（A 件 2400 先切，B 件 3400 后切）：
+
+| 事件 | A 权益 | B 权益 | 说明 |
+| --- | ---: | ---: | --- |
+| A 件 2400 从 A 根 | −2405 `consume` → **3595** | 6000 | 自料自单，一笔消耗 |
+| B 件 3400 从 A 根 | −3405 `consume` 再 +3405 `sub_in`（净 0）→ **3595** | −3405 `sub_out` → **2595** | 同一 `settlement_group` 三笔分录 |
+
+要点：物理消耗始终先借记**供料根权属人 A**；B 的 `sub_out −3405` **就是**其代用消耗兼权益移转，
+**不再**给 B 追加一笔 generic `consume`，否则 B 被重复扣除。终态 A=3595、B=2595，合计 6190，
+对应实物 A 根余 190（6000−5810）+ B 根完整 6000 = 6190。
+
+隔离路线数字相同但实物归属不同：A 根余 3595、B 根余 2595，各自只有一笔 `consume`。
+
+## 7.4 退料 3590 的二次平衡
+
+A 申请从 B 的完整 6000 根裁 3590：批准时 `equity_cost=3595`（3590+5 锯缝），仅 `reserved_mm += 3595`，
+`returned_net_mm=0`；真实裁切时写 `return_deliver −3590`、`return_kerf −5`，A→0，
+B 根 `remaining 6000→2405`（cursor 3595）。此时在库实物 = A 根 190 + B 根 2405 = 2595 = B 权益。
+
+## 7.5 对账恒等式与并发/一致性
+
+`GET /api/inbound/reconciliation` 校验：
+
+```
+Σ 客户权益(按材质) = Σ 在库来料 remaining_length_mm + Σ 未结丢失案件 affected_equity_mm
+```
+
+- 批准未交退料不破坏恒等式：实物 `remaining` 不变，权益也未扣，仅在客户可用权益中冻结 `equity_cost`。
+- 丢失：物料转 `lost` 移出在库合计，未结案件计入索赔项；等量补料新增实物，现金理赔写 `compensation_writeoff`。
+- 并发领用同一根：先按 id 排序锁客户行，再 `SELECT … FOR UPDATE ... populate_existing()` 锁物料并强制读最新毫米，
+  第二个事务在锁后读到首个事务提交后的 `remaining`，超出 `remaining − reserved` 即 `insufficient_material`，不会双花。
+- 收货扫码、加工幂等键、退料交付均幂等；重复扫码只累加 `scan_count` 并返回原单，绝不重复权益/实物。
+

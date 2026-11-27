@@ -29,6 +29,7 @@ async def get_db() -> AsyncIterator[AsyncSession]:
 
 
 async def init_models() -> None:
+    from . import inbound_models  # noqa: F401  (register inbound ownership tables)
     from . import models  # noqa: F401  (register metadata)
 
     async with engine.begin() as conn:

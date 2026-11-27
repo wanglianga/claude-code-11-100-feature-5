@@ -34,6 +34,7 @@ class Role(str, enum.Enum):
     PICKER = "picker"         # 领料员：扫码领料
     CUTTER = "cutter"         # 锯切员：开切、分刀报工
     INSPECTOR = "inspector"   # 余料验收员
+    CUSTOMER = "customer"     # 来料客户：确认实测、授权混用、追踪自有权益与退料
 
 
 class BarStatus(str, enum.Enum):

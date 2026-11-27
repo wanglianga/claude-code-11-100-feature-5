@@ -84,6 +84,11 @@ async def seed_if_empty() -> None:
             )
         await db.commit()
 
+        # Customer-supplied-material portal accounts (CUST-A / CUST-B).
+        from .services.inbound import ensure_demo_customers
+
+        await ensure_demo_customers(db)
+
 
 if __name__ == "__main__":
     asyncio_run = __import__("asyncio").run

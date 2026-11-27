@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .db import init_models
-from .routers import api
+from .routers import api, inbound
 from .seed import seed_if_empty
 
 STATIC_DIR = Path(os.getenv("CUTPLAN_STATIC_DIR", Path(__file__).resolve().parents[2] / "frontend" / "dist"))
@@ -36,6 +36,7 @@ app.add_middleware(
 )
 
 app.include_router(api.router)
+app.include_router(inbound.router)
 
 
 @app.get("/api/health")

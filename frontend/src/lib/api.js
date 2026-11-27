@@ -65,6 +65,7 @@ export const ROLE_LABELS = {
   picker: '领料员',
   cutter: '锯切员',
   inspector: '余料验收员',
+  customer: '来料客户',
 }
 
 export const ROLE_HOME = {
@@ -72,6 +73,7 @@ export const ROLE_HOME = {
   picker: '/picking',
   cutter: '/cutting',
   inspector: '/remnants',
+  customer: '/my-materials',
 }
 
 export const BAR_STATUS = {
